@@ -181,6 +181,16 @@ enum : uint32_t {
     // that a lagging node relays what its peers relay.
     SCRIPT_VERIFY_UNIFIED_SIGHASH = (1U << 22),
 
+    // CHECKTEMPLATEVERIFY validation (BIP-119)
+    // (bits 21-25 are taken by the RDTS and unified sighash flags above)
+    SCRIPT_VERIFY_CHECKTEMPLATEVERIFY = (1U << 26),
+
+    // discourage upgradable OP_CHECKTEMPLATEVERIFY hashes
+    SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_CHECKTEMPLATEVERIFY = (1U << 27),
+
+    // discourage OP_CHECKTEMPLATEVERIFY
+    SCRIPT_VERIFY_DISCOURAGE_CHECKTEMPLATEVERIFY = (1U << 28),
+
     // Constants to point to the highest flag in use. Add new flags above this line.
     //
     SCRIPT_VERIFY_END_MARKER
@@ -380,7 +390,7 @@ public:
          return false;
     }
 
-    virtual bool CheckDefaultCheckTemplateVerifyHash(const std::vector<unsigned char>& hash) const
+    virtual bool CheckDefaultCheckTemplateVerifyHash(const std::span<const unsigned char>& hash) const
     {
         return false;
     }
@@ -436,7 +446,7 @@ public:
     bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr, SighashRules sighash_rules = SighashRules::LEGACY) const override;
     bool CheckLockTime(const CScriptNum& nLockTime) const override;
     bool CheckSequence(const CScriptNum& nSequence) const override;
-    bool CheckDefaultCheckTemplateVerifyHash(const std::vector<unsigned char>& hash) const override;
+    bool CheckDefaultCheckTemplateVerifyHash(const std::span<const unsigned char>& hash) const override;
 
     bool m_require_sighash_all{false};
 };
