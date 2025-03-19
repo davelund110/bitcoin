@@ -2011,6 +2011,9 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const ChainstateManager& 
     RdtsFlagDayDescPushBack(blockindex, softforks, chainman);
     UniValue maturity{GetCoinbaseMaturityDeploymentInfo(chainman.GetConsensus(), blockindex->nHeight + 1)};
     if (!maturity.isNull()) softforks.pushKV("long_coinbase_maturity", std::move(maturity));
+    if (chainman.GetParams().GetChainType() == ChainType::REGTEST) {
+        SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_CTV);
+    }
     return softforks;
 }
 } // anon namespace

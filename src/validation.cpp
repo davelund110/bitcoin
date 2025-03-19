@@ -1562,7 +1562,7 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     // ConsensusScriptChecks shares ws.m_precomputed_txdata with this call, and
     // what that precomputes depends on SCRIPT_VERIFY_UNIFIED_SIGHASH, so both take
     // that flag from the same place.
-    const unsigned int scriptVerifyFlags = PolicyScriptVerifyFlags(args.m_ignore_rejects) |
+    unsigned int scriptVerifyFlags = PolicyScriptVerifyFlags(args.m_ignore_rejects) |
         UnifiedSighashMempoolFlag(m_active_chainstate.m_chainman);
 
     // The datacarrier recount below runs only when -datacarrierfullcount is on, the limit is enforced,
@@ -1573,6 +1573,12 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     const bool recount{m_pool.m_opts.datacarrier_fullcount &&
                        !args.m_ignore_rejects.count("txn-datacarrier-exceeded") &&
                        tx.HasWitness()};
+
+    // CHECKTEMPLATEVERIFY (BIP119) is always active on regtest, but no other chain.
+    if (args.m_chainparams.GetChainType() == ChainType::REGTEST) {
+        scriptVerifyFlags |= SCRIPT_VERIFY_CHECKTEMPLATEVERIFY;
+        scriptVerifyFlags &= ~SCRIPT_VERIFY_DISCOURAGE_CHECKTEMPLATEVERIFY;
+    }
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
@@ -2869,6 +2875,11 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
     const auto it{consensusparams.script_flag_exceptions.find(*Assert(block_index.phashBlock))};
     if (it != consensusparams.script_flag_exceptions.end()) {
         flags = it->second;
+    }
+
+    // Enforce CHECKTEMPLATEVERIFY (BIP119)
+    if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_CTV)) {
+        flags |= SCRIPT_VERIFY_CHECKTEMPLATEVERIFY;
     }
 
     // Enforce the DERSIG (BIP66) rule
