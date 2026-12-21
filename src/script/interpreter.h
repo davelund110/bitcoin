@@ -493,6 +493,11 @@ public:
     {
         return m_checker.CheckSequence(nSequence);
     }
+
+    bool CheckDefaultCheckTemplateVerifyHash(const std::span<const unsigned char>& hash) const override
+    {
+        return m_checker.CheckDefaultCheckTemplateVerifyHash(hash);
+    }
 };
 
 /**
