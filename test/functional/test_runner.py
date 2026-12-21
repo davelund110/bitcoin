@@ -341,6 +341,7 @@ BASE_SCRIPTS = [
     'feature_nulldummy.py',
     'feature_checktemplateverify.py',
     'feature_checktemplateverify.py --knotspolicy',
+    'feature_ctv_activation.py',
     'mempool_accept.py',
     'mempool_fee_histogram.py',
     'mempool_expiry.py',
