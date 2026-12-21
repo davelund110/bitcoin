@@ -340,6 +340,7 @@ BASE_SCRIPTS = [
     'p2p_initial_headers_sync.py',
     'feature_nulldummy.py',
     'feature_checktemplateverify.py',
+    'feature_checktemplateverify.py --knotspolicy',
     'mempool_accept.py',
     'mempool_fee_histogram.py',
     'mempool_expiry.py',
