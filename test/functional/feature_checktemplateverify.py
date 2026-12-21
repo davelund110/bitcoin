@@ -3,7 +3,8 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """
-Test OP_CHECKTEMPLATEVERIFY (BIP-119)
+Test OP_CHECKTEMPLATEVERIFY (BIP-119), which this chain enforces in tapscript
+only. In legacy, P2SH and segwit v0 scripts the opcode stays OP_NOP4.
 """
 
 from test_framework.blocktools import (
@@ -24,16 +25,12 @@ from test_framework.p2p import P2PInterface
 from test_framework.script import (
     CScript,
     OP_TRUE,
-    OP_DEPTH,
-    OP_ENDIF,
-    OP_IF,
     OP_CHECKTEMPLATEVERIFY,
     OP_FALSE,
-    OP_DROP,
     taproot_construct,
 )
 from test_framework.script_util import script_to_p2sh_script
-from test_framework.key import ECKey, compute_xonly_pubkey
+from test_framework.key import compute_xonly_pubkey
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 from test_framework.wallet import MiniWallet, MiniWalletMode
@@ -43,12 +40,19 @@ from io import BytesIO
 from test_framework.address import script_to_p2sh
 
 CHECKTEMPLATEVERIFY_ERROR = "mandatory-script-verify-flag-failed (Script failed an OP_CHECKTEMPLATEVERIFY operation)"
+CHECKTEMPLATEVERIFY_MEMPOOL_ERROR = "mempool-script-verify-flag-failed (Script failed an OP_CHECKTEMPLATEVERIFY operation)"
 DISCOURAGED_ERROR = (
-    "non-mandatory-script-verify-flag (NOPx reserved for soft-fork upgrades)"
+    "mempool-script-verify-flag-failed (NOPx reserved for soft-fork upgrades)"
 )
 STACK_TOO_SHORT_ERROR = (
+    "mempool-script-verify-flag-failed (Operation not valid with the current stack size)"
+)
+STACK_TOO_SHORT_BLOCK_ERROR = (
     "mandatory-script-verify-flag-failed (Operation not valid with the current stack size)"
 )
+
+# Internal key for the taproot outputs (private key 1); only script paths are used.
+INTERNAL_KEY, _ = compute_xonly_pubkey((1).to_bytes(32, "big"))
 
 
 def random_bytes(n):
@@ -80,27 +84,29 @@ def random_real_outputs_and_script(n, nIn=0, nVin=1, vin_override=None):
     return outputs, script
 
 
+def taproot_leaf(script):
+    """Return (scriptPubKey, witness stack suffix) for a taproot output with
+    script as its only leaf."""
+    info = taproot_construct(INTERNAL_KEY, [("leaf", script)])
+    control_block = bytes([0xC0 + info.negflag]) + info.internal_pubkey + info.leaves["leaf"].merklebranch
+    return info.scriptPubKey, [bytes(script), control_block]
+
+
 def random_secure_tree(depth):
+    """A congestion control tree of taproot CTV outputs. Each level is a list
+    of (CTxOut, witness stack to spend it); the leaves are plain outputs."""
     leaf_nodes = [
-        CTxOut(nValue=100, scriptPubKey=CScript(bytes([0, 0x14]) + random_bytes(20)))
+        (CTxOut(nValue=100, scriptPubKey=CScript(bytes([0, 0x14]) + random_bytes(20))), None)
         for x in range(2 ** depth)
     ]
-    outputs_tree = [[CTxOut()] * (2 ** i) for i in range(depth)] + [leaf_nodes]
-    for d in range(1, depth + 2):
-        idxs = zip(
-            range(0, len(outputs_tree[-d]), 2), range(1, len(outputs_tree[-d]), 2)
-        )
-        for (idx, (a, b)) in enumerate(
-            [(outputs_tree[-d][i], outputs_tree[-d][j]) for (i, j) in idxs]
-        ):
-            s = CScript(
-                bytes([0x20])
-                + template_hash_for_outputs([a, b])
-                + bytes([OP_CHECKTEMPLATEVERIFY])
-            )
-            a = sum(o.nValue for o in [a, b])
-            t = CTxOut(a + 1000, s)
-            outputs_tree[-d - 1][idx] = t
+    outputs_tree = [[None] * (2 ** i) for i in range(depth)] + [leaf_nodes]
+    for d in range(1, depth + 1):
+        children = outputs_tree[-d]
+        for idx in range(len(children) // 2):
+            a, b = children[2 * idx][0], children[2 * idx + 1][0]
+            script = CScript([template_hash_for_outputs([a, b]), OP_CHECKTEMPLATEVERIFY])
+            spk, witness = taproot_leaf(script)
+            outputs_tree[-d - 1][idx] = (CTxOut(a.nValue + b.nValue + 1000, spk), witness)
     return outputs_tree
 
 
@@ -126,12 +132,30 @@ def create_transaction_to_script(node, wallet, txid, script, *, amount_sats):
     return tx
 
 
+def spend(outpoints, outputs, witnesses=None, scriptsigs=None):
+    """Version 2 transaction with nLockTime 0 and nSequence 0 on every input."""
+    tx = CTransaction()
+    tx.version = 2
+    tx.vin = [CTxIn(o, scriptsigs[i] if scriptsigs else CScript()) for i, o in enumerate(outpoints)]
+    tx.vout = [CTxOut(o.nValue, o.scriptPubKey) for o in outputs]
+    if witnesses:
+        tx.wit.vtxinwit = [CTxInWitness() for _ in outpoints]
+        for i, w in enumerate(witnesses):
+            tx.wit.vtxinwit[i].scriptWitness.stack = list(w or [])
+    tx.rehash()
+    return tx
+
+
 class CheckTemplateVerifyTest(BitcoinTestFramework):
+    def add_options(self, parser):
+        parser.add_argument("--knotspolicy", action="store_true", default=False,
+                            help="Run with Knots' default relay policy instead of -corepolicy")
+
     def set_test_params(self):
         self.num_nodes = 1
         # Use only one script thread to get the exact reject reason for testing
         self.extra_args = [
-            ["-par=1"]
+            ["-par=1"] + (["-corepolicy=0"] if self.options.knotspolicy else [])
         ]
         self.setup_clean_chain = True
         self.rpc_timeout = 120
@@ -160,578 +184,197 @@ class CheckTemplateVerifyTest(BitcoinTestFramework):
         assert_equal(self.nodes[0].submitblock(block), cause)
         assert_equal(self.nodes[0].getbestblockhash(), self.tip)
 
+    def add_block_and_roll_back(self, txs):
+        self.nodes[0].invalidateblock(self.add_block(txs))
+
+    def mempool_rejects(self, tx, reason):
+        assert_raises_rpc_error(-26, reason, self.nodes[0].sendrawtransaction, tx.serialize().hex())
+
     def run_test(self):
         """
-        The goal is to test a number of circumstances and combinations of parameters. Roughly:
-
-          - Taproot OP_CTV
-          - SegWit OP_CTV
-          - SegWit OP_CTV wrong size on stack
-            - fails policy
-            - passes consensus
-          - SegWit OP_CTV no argument in stack from program
-            - fails policy and consensus with empty stack
-            - passes consensus and policy when argument is the correct hash
-            - passes consensus when argument is non 32 bytes
-            - fails policy when argument is non 32 bytes
-          - P2SH OP_CTV (impossible to spend w/o hash cycle!)
-          - Bare OP_CTV
-          - OP_CTV at vin index 0
-          - OP_CTV at vin index > 0
-          - OP_CTV with scriptSigs set
-          - OP_CTV without scriptSigs set
-          - OP_CTV with multiple inputs
-          - accepting correct parameters
-          - rejecting incorrect parameters
-          - OP_CTV in a tree
-
-        A few tests may seem redundant, but it is because they are testing the cached computation of the hash
-        at vin index 0
+        Taproot (tapscript) OP_CTV:
+          - accepting a matching spend, rejecting changed outputs or inputs
+          - non-32-byte argument: fails policy, passes consensus
+          - template hash taken from the witness stack (empty stack, wrong
+            size, correct hash, wrong hash)
+          - a congestion control tree
+          - OP_CTV at input index > 0, with and without scriptSigs on other
+            inputs, including uncached hash computation at index > 0
+        Outside tapscript (segwit v0, P2SH, bare) OP_CTV is OP_NOP4:
+          - a template mismatch is valid in a block, and spends fail policy
+            as an upgradable NOP
+          - a bare CTV output is not standard
         """
-        wallet = MiniWallet(self.nodes[0], mode=MiniWalletMode.RAW_P2PK)
-        self.nodes[0].add_p2p_connection(P2PInterface())
+        node = self.nodes[0]
+        wallet = MiniWallet(node, mode=MiniWalletMode.RAW_P2PK)
+        node.add_p2p_connection(P2PInterface())
 
         BLOCKS = 115
         self.log.info("Mining %d blocks for mature coinbases", BLOCKS)
         # Drop the last 100 as they're unspendable!
         coinbase_txids = [
-            self.nodes[0].getblock(b)["tx"][0]
+            node.getblock(b)["tx"][0]
             for b in self.generate(wallet, BLOCKS)[:-100]
         ]
-        get_coinbase = lambda: coinbase_txids.pop()
+
+        def fund(script_pubkey, amount_sats):
+            return create_transaction_to_script(node, wallet, coinbase_txids.pop(), script_pubkey, amount_sats=amount_sats)
 
         self.log.info("Creating setup transactions")
-
-        self.log.info("Creating script for 10 random outputs")
         outputs, script = random_real_outputs_and_script(10)
-        # Add some fee satoshis
-        amount_sats = sum(out.nValue for out in outputs) + 200 * 500
+        amount_sats = sum(out.nValue for out in outputs) + 200 * 500  # add some fee
+        tap_spk, tap_witness = taproot_leaf(script)
 
-        self.log.info("Creating funding txn for 10 random outputs as a Taproot script")
-        private_key = ECKey()
-        # use simple deterministic private key (k=1)
-        private_key.set((1).to_bytes(32, "big"), False)
-        assert private_key.is_valid
-        public_key, _ = compute_xonly_pubkey(private_key.get_bytes())
-        taproot = taproot_construct(public_key, [("only-path", script, 0xC0)])
-        taproot_ctv_funding_tx = create_transaction_to_script(
-            self.nodes[0],
-            wallet,
-            get_coinbase(),
-            taproot.scriptPubKey,
-            amount_sats=amount_sats,
-        )
-
-        self.log.info("Creating funding txn for 10 random outputs as a segwit script")
-        segwit_ctv_funding_tx = create_transaction_to_script(
-            self.nodes[0],
-            wallet,
-            get_coinbase(),
-            CScript([0, sha256(script)]),
-            amount_sats=amount_sats,
-        )
-
-        self.log.info("Creating a CTV with a non 32 byte stack segwit script")
-        segwit_ctv_funding_tx_wrongsize_stack = create_transaction_to_script(
-            self.nodes[0],
-            wallet,
-            get_coinbase(),
-            CScript([0, sha256(CScript([OP_TRUE, OP_CHECKTEMPLATEVERIFY]))]),
-            amount_sats=amount_sats,
-        )
-
-        self.log.info("Creating a CTV with an empty stack segwit script")
-        # allows either calling with empty witness stack or with a 32 byte hash (cleanstack rule)
-        empty_stack_script = CScript(
-            [OP_CHECKTEMPLATEVERIFY, OP_DEPTH, OP_IF, OP_DROP, OP_ENDIF, OP_TRUE]
-        )
-        segwit_ctv_funding_tx_empty_stack = create_transaction_to_script(
-            self.nodes[0],
-            wallet,
-            get_coinbase(),
-            CScript([0, sha256(empty_stack_script)]),
-            amount_sats=amount_sats,
-        )
-
-        self.log.info(
-            "Creating funding txn for 10 random outputs as a p2sh script (impossible to spend)"
-        )
-        p2sh_ctv_funding_tx = create_transaction_to_script(
-            self.nodes[0],
-            wallet,
-            get_coinbase(),
-            script_to_p2sh_script(script),
-            amount_sats=amount_sats,
-        )
+        wrongsize_spk, wrongsize_witness = taproot_leaf(CScript([OP_TRUE, OP_CHECKTEMPLATEVERIFY]))
+        from_stack_spk, from_stack_witness = taproot_leaf(CScript([OP_CHECKTEMPLATEVERIFY]))
 
         # Small tree size 4 for test speed.
-        # Can be set to a large value like 16 (i.e., 65K txns).
         TREE_SIZE = 4
-        self.log.info(f"Creating script for tree size depth {TREE_SIZE}")
-        congestion_tree_txo = random_secure_tree(TREE_SIZE)
+        tree = random_secure_tree(TREE_SIZE)
+        tree_root, tree_root_witness = tree[0][0]
 
-        self.log.info(f"Creating funding txn for tree size depth {TREE_SIZE}")
-        bare_ctv_tree_funding_tx = create_transaction_to_script(
-            self.nodes[0],
-            wallet,
-            get_coinbase(),
-            congestion_tree_txo[0][0].scriptPubKey,
-            amount_sats=congestion_tree_txo[0][0].nValue,
-        )
+        outputs_pos_2, script_pos_2 = random_real_outputs_and_script(10, 1, 2)
+        amount_pos_2 = sum(out.nValue for out in outputs_pos_2) + 200 * 500
+        pos_2_spk, pos_2_witness = taproot_leaf(script_pos_2)
 
-        self.log.info("Creating script for spend at position 2")
-        outputs_position_2, script_position_2 = random_real_outputs_and_script(10, 1, 2)
-        # Add some fee satoshis
-        amount_position_2 = sum(out.nValue for out in outputs_position_2) + 200 * 500
+        # A taproot input has an empty scriptSig; the CTV hash commits to the
+        # scriptSig of the other (legacy) input.
+        outputs_ss, script_ss = random_real_outputs_and_script(
+            10, 0, 2, [CTxIn(scriptSig=CScript()), CTxIn(scriptSig=CScript([OP_FALSE]))])
+        amount_ss = sum(out.nValue for out in outputs_ss) + 200 * 500
+        ss_spk, ss_witness = taproot_leaf(script_ss)
 
-        self.log.info("Creating funding txn for spend at position 2")
-        bare_ctv_position_2_funding_tx = create_transaction_to_script(
-            self.nodes[0],
-            wallet,
-            get_coinbase(),
-            script_position_2,
-            amount_sats=amount_position_2,
-        )
-
-        self.log.info(
-            "Creating script for spend at position 1 with 2 non-null scriptsigs"
-        )
-        (
-            outputs_specific_scriptSigs,
-            script_specific_scriptSigs,
-        ) = random_real_outputs_and_script(
-            10,
-            0,
-            2,
-            [CTxIn(scriptSig=CScript([OP_TRUE])), CTxIn(scriptSig=CScript([OP_FALSE]))],
-        )
-        # Add some fee satoshis
-        amount_specific_scriptSigs = (
-            sum(out.nValue for out in outputs_specific_scriptSigs) + 200 * 500
-        )
-
-        self.log.info(
-            "Creating funding txn for spend at position 1 with 2 non-null scriptsigs"
-        )
-        bare_ctv_specific_scriptSigs_funding_tx = create_transaction_to_script(
-            self.nodes[0],
-            wallet,
-            get_coinbase(),
-            script_specific_scriptSigs,
-            amount_sats=amount_specific_scriptSigs,
-        )
-
-        self.log.info(
-            "Creating script for spend at position 2 with 2 non-null scriptsigs"
-        )
-        (
-            outputs_specific_scriptSigs_position_2,
-            script_specific_scriptSigs_position_2,
-        ) = random_real_outputs_and_script(
-            10,
-            1,
-            2,
-            [CTxIn(scriptSig=CScript([OP_TRUE])), CTxIn(scriptSig=CScript([OP_FALSE]))],
-        )
-        # Add some fee satoshis
-        amount_specific_scriptSigs_position_2 = (
-            sum(out.nValue for out in outputs_specific_scriptSigs_position_2)
-            + 200 * 500
-        )
-
-        self.log.info(
-            "Creating funding txn for spend at position 2 with 2 non-null scriptsigs"
-        )
-        bare_ctv_specific_scriptSigs_position_2_funding_tx = (
-            create_transaction_to_script(
-                self.nodes[0],
-                wallet,
-                get_coinbase(),
-                script_specific_scriptSigs_position_2,
-                amount_sats=amount_specific_scriptSigs_position_2,
-            )
-        )
-
-        self.log.info("Creating funding txns for some anyone can spend outputs")
-        anyone_can_spend_funding_tx = create_transaction_to_script(
-            self.nodes[0],
-            wallet,
-            get_coinbase(),
-            CScript([OP_TRUE]),
-            amount_sats=amount_sats,
-        )
-        bare_anyone_can_spend_funding_tx = create_transaction_to_script(
-            self.nodes[0],
-            wallet,
-            get_coinbase(),
-            CScript([OP_TRUE]),
-            amount_sats=amount_sats,
-        )
+        outputs_ss_pos_2, script_ss_pos_2 = random_real_outputs_and_script(
+            10, 1, 2, [CTxIn(scriptSig=CScript([OP_TRUE])), CTxIn(scriptSig=CScript())])
+        amount_ss_pos_2 = sum(out.nValue for out in outputs_ss_pos_2) + 200 * 500
+        ss_pos_2_spk, ss_pos_2_witness = taproot_leaf(script_ss_pos_2)
 
         funding_txs = [
-            taproot_ctv_funding_tx,
-            segwit_ctv_funding_tx,
-            segwit_ctv_funding_tx_wrongsize_stack,
-            segwit_ctv_funding_tx_empty_stack,
-            p2sh_ctv_funding_tx,
-            anyone_can_spend_funding_tx,
-            bare_ctv_tree_funding_tx,
-            bare_ctv_position_2_funding_tx,
-            bare_anyone_can_spend_funding_tx,
-            bare_ctv_specific_scriptSigs_funding_tx,
-            bare_ctv_specific_scriptSigs_position_2_funding_tx,
+            fund(tap_spk, amount_sats),
+            fund(wrongsize_spk, amount_sats),
+            fund(from_stack_spk, amount_sats),
+            fund(tree_root.scriptPubKey, tree_root.nValue),
+            fund(pos_2_spk, amount_pos_2),
+            fund(ss_spk, amount_ss),
+            fund(ss_pos_2_spk, amount_ss_pos_2),
+            fund(CScript([OP_TRUE]), amount_sats),
+            # Outside tapscript: the same CTV script as segwit v0, P2SH and bare.
+            fund(CScript([0, sha256(script)]), amount_sats),
+            fund(script_to_p2sh_script(script), amount_sats),
+            fund(script, amount_sats),
         ]
-
-        self.log.info("Obtaining TXIDs")
         (
-            taproot_ctv_outpoint,
-            segwit_ctv_outpoint,
-            segwit_ctv_wrongsize_stack_outpoint,
-            segwit_ctv_empty_stack_outpoint,
-            p2sh_ctv_outpoint,
+            tap_outpoint,
+            wrongsize_outpoint,
+            from_stack_outpoint,
+            tree_outpoint,
+            pos_2_outpoint,
+            ss_outpoint,
+            ss_pos_2_outpoint,
             anyone_can_spend_outpoint,
-            bare_ctv_tree_outpoint,
-            bare_ctv_position_2_outpoint,
-            bare_anyone_can_spend_outpoint,
-            bare_ctv_specific_scriptSigs_outpoint,
-            bare_ctv_specific_scriptSigs_position_2_outpoint,
-        ) = [COutPoint(int(tx.txid_hex, 16), 0) for tx in funding_txs]
+            segwit_outpoint,
+            p2sh_outpoint,
+            bare_outpoint,
+        ) = [COutPoint(int(tx.rehash(), 16), 0) for tx in funding_txs]
+
+        self.log.info("A bare CTV output is not standard")
+        assert_equal(node.testmempoolaccept([funding_txs[-1].serialize().hex()])[0]["reject-reason"], "scriptpubkey")
 
         self.log.info("Funding all outputs")
         self.add_block(funding_txs)
 
-        self.log.info("Testing Taproot OP_CHECKTEMPLATEVERIFY spend")
-        # Test sendrawtransaction
-        taproot_check_template_verify_tx = CTransaction()
-        taproot_check_template_verify_tx.version = 2
-        taproot_check_template_verify_tx.vin = [CTxIn(taproot_ctv_outpoint)]
-        taproot_check_template_verify_tx.vout = outputs
-        taproot_check_template_verify_tx.wit.vtxinwit += [CTxInWitness()]
-        taproot_check_template_verify_tx.wit.vtxinwit[0].scriptWitness.stack = [
-            script,
-            bytes([0xC0 + taproot.negflag]) + taproot.internal_pubkey,
-        ]
-        assert_equal(
-            self.nodes[0].sendrawtransaction(
-                taproot_check_template_verify_tx.serialize().hex()
-            ),
-            taproot_check_template_verify_tx.txid_hex,
-        )
-        self.log.info(
-            "Taproot OP_CHECKTEMPLATEVERIFY spend accepted by sendrawtransaction"
-        )
+        self.log.info("Taproot OP_CHECKTEMPLATEVERIFY: changed outputs fail policy")
+        mutated = spend([tap_outpoint], outputs, [tap_witness])
+        mutated.vout[0].nValue += 1
+        mutated.rehash()
+        self.mempool_rejects(mutated, CHECKTEMPLATEVERIFY_MEMPOOL_ERROR)
 
-        # Now we verify that a block with this transaction is also valid
-        blockhash = self.add_block([taproot_check_template_verify_tx])
-        self.log.info("Taproot OP_CHECKTEMPLATEVERIFY spend accepted in a block")
+        self.log.info("Taproot OP_CHECKTEMPLATEVERIFY: a matching spend is accepted")
+        tap_tx = spend([tap_outpoint], outputs, [tap_witness])
+        assert_equal(node.sendrawtransaction(tap_tx.serialize().hex()), tap_tx.rehash())
+        self.add_block_and_roll_back([tap_tx])
 
-        self.log.info("Rolling back the block")
-        # Reset tip
-        self.nodes[0].invalidateblock(blockhash)
+        self.log.info("... changed outputs fail in a block")
+        self.fail_block([mutated])
+        self.log.info("... and so does an added input")
+        two_inputs = spend([tap_outpoint, anyone_can_spend_outpoint], outputs, [tap_witness, None])
+        self.fail_block([two_inputs])
+        self.log.info("... the second input was spendable by itself")
+        self.add_block_and_roll_back([spend([anyone_can_spend_outpoint], [CTxOut(amount_sats - 1000, random_p2sh())])])
 
-        self.log.info("Testing Segwit OP_CHECKTEMPLATEVERIFY spend")
-        # Test sendrawtransaction
-        check_template_verify_tx = CTransaction()
-        check_template_verify_tx.version = 2
-        check_template_verify_tx.vin = [CTxIn(segwit_ctv_outpoint)]
-        check_template_verify_tx.vout = outputs
+        self.log.info("Taproot OP_CHECKTEMPLATEVERIFY with a non-32-byte argument")
+        wrongsize_tx = spend([wrongsize_outpoint], outputs, [wrongsize_witness])
+        self.mempool_rejects(wrongsize_tx, DISCOURAGED_ERROR)
+        self.log.info("... is discouraged, but valid in a block (reserved for upgrades)")
+        self.add_block_and_roll_back([wrongsize_tx])
 
-        check_template_verify_tx.wit.vtxinwit += [CTxInWitness()]
-        check_template_verify_tx.wit.vtxinwit[0].scriptWitness.stack = [script]
-        assert_equal(
-            self.nodes[0].sendrawtransaction(
-                check_template_verify_tx.serialize().hex()
-            ),
-            check_template_verify_tx.txid_hex,
-        )
-        self.log.info(
-            "Segwit OP_CHECKTEMPLATEVERIFY spend accepted by sendrawtransaction"
-        )
+        self.log.info("Taproot OP_CHECKTEMPLATEVERIFY with the hash from the witness stack")
+        from_stack_tx = spend([from_stack_outpoint], outputs, [from_stack_witness])
+        self.log.info("... fails with an empty stack")
+        self.mempool_rejects(from_stack_tx, STACK_TOO_SHORT_ERROR)
+        self.fail_block([from_stack_tx], STACK_TOO_SHORT_BLOCK_ERROR)
+        self.log.info("... is discouraged with a non-32-byte element, but valid in a block")
+        from_stack_tx.wit.vtxinwit[0].scriptWitness.stack = [b"\x01"] + from_stack_witness
+        self.mempool_rejects(from_stack_tx, DISCOURAGED_ERROR)
+        self.add_block_and_roll_back([from_stack_tx])
+        self.log.info("... is accepted with the correct hash")
+        h = from_stack_tx.get_standard_template_hash(0)
+        from_stack_tx.wit.vtxinwit[0].scriptWitness.stack = [h] + from_stack_witness
+        assert_equal(node.sendrawtransaction(from_stack_tx.serialize().hex()), from_stack_tx.rehash())
+        self.add_block_and_roll_back([from_stack_tx])
+        self.log.info("... and fails with another 32-byte hash")
+        from_stack_tx.wit.vtxinwit[0].scriptWitness.stack = [h[::-1]] + from_stack_witness
+        self.fail_block([from_stack_tx])
 
-        # Now we verify that a block with this transaction is also valid
-        blockhash = self.add_block([check_template_verify_tx])
-        self.log.info("Segwit OP_CHECKTEMPLATEVERIFY spend accepted in a block")
-
-        self.log.info("Rolling back the block")
-        # Reset tip
-        self.nodes[0].invalidateblock(blockhash)
-
-        # Show any modification will break the validity
-        self.log.info(
-            "Modifying Segwit OP_CHECKTEMPLATEVERIFY spend, block should fail"
-        )
-        check_template_verify_tx_mutated_amount = check_template_verify_tx
-        check_template_verify_tx_mutated_amount.vout[0].nValue += 1
-        check_template_verify_tx_mutated_amount.txid_hex
-        self.fail_block([check_template_verify_tx_mutated_amount])
-        self.log.info("Modified Segwit OP_CHECKTEMPLATEVERIFY spend failed to confirm")
-
-        # Now show that only one input allowed
-        self.log.info("Testing that multiple inputs are disallowed when specified")
-        check_template_verify_two_inputs = check_template_verify_tx
-        check_template_verify_two_inputs.vin += [CTxIn(anyone_can_spend_outpoint)]
-        check_template_verify_two_inputs.txid_hex
-        self.fail_block([check_template_verify_two_inputs])
-
-        self.log.info(
-            "Testing that the second input specified was actually spendable by itself"
-        )
-
-        # Second UTXO was actually spendable
-        spendtx = CTransaction()
-        spendtx.version = 2
-        spendtx.vin = [CTxIn(anyone_can_spend_outpoint)]
-        spendtx.vout += [CTxOut(int(amount_sats - 1000), random_p2sh())]
-        spendtx.txid_hex
-        blockhash = self.add_block([spendtx])
-        # Reset tip
-        self.nodes[0].invalidateblock(blockhash)
-
-        self.log.info(
-            "Testing Segwit OP_CHECKTEMPLATEVERIFY spend with a wrong size argument"
-        )
-        # Test sendrawtransaction
-        check_template_verify_tx_wrongsize_stack = CTransaction()
-        check_template_verify_tx_wrongsize_stack.version = 2
-        check_template_verify_tx_wrongsize_stack.vin = [
-            CTxIn(segwit_ctv_wrongsize_stack_outpoint)
-        ]
-        check_template_verify_tx_wrongsize_stack.vout = outputs
-
-        check_template_verify_tx_wrongsize_stack.wit.vtxinwit += [CTxInWitness()]
-        check_template_verify_tx_wrongsize_stack.wit.vtxinwit[0].scriptWitness.stack = [
-            CScript([OP_TRUE, OP_CHECKTEMPLATEVERIFY])
-        ]
-
-        assert_raises_rpc_error(
-            -26,
-            DISCOURAGED_ERROR,
-            self.nodes[0].sendrawtransaction,
-            check_template_verify_tx_wrongsize_stack.serialize().hex(),
-        )
-        self.log.info(
-            "OP_CHECKTEMPLATEVERIFY with wrong size stack rejected by sendrawtransaction as discouraged"
-        )
-
-        # Now we verify that a block with this transaction is valid
-        blockhash = self.add_block([check_template_verify_tx_wrongsize_stack])
-        self.log.info(
-            "Segwit OP_CHECKTEMPLATEVERIFY with wrong size stack spend accepted in a block (soft fork upgradable)"
-        )
-
-        self.log.info(
-            "Testing Segwit OP_CHECKTEMPLATEVERIFY spend with an empty stack argument"
-        )
-        # Test sendrawtransaction
-        check_template_verify_tx_empty_stack = CTransaction()
-        check_template_verify_tx_empty_stack.version = 2
-        check_template_verify_tx_empty_stack.vin = [
-            CTxIn(segwit_ctv_empty_stack_outpoint)
-        ]
-        check_template_verify_tx_empty_stack.vout = outputs
-
-        check_template_verify_tx_empty_stack.wit.vtxinwit += [CTxInWitness()]
-        check_template_verify_tx_empty_stack.wit.vtxinwit[0].scriptWitness.stack = [
-            empty_stack_script
-        ]
-
-        assert_raises_rpc_error(
-            -26,
-            STACK_TOO_SHORT_ERROR,
-            self.nodes[0].sendrawtransaction,
-            check_template_verify_tx_empty_stack.serialize().hex(),
-        )
-
-        self.log.info(
-            "OP_CHECKTEMPLATEVERIFY with wrong size stack rejected by sendrawtransaction as discouraged"
-        )
-
-        # Now we verify that a block with this transaction is invalid
-        self.fail_block([check_template_verify_tx_empty_stack], STACK_TOO_SHORT_ERROR)
-        self.log.info(
-            "Segwit OP_CHECKTEMPLATEVERIFY with wrong size stack spend rejected from block"
-        )
-
-        # Show that putting some element on the stack makes it succeed for consensus but fail policy
-        self.log.info(
-            "Segwit OP_CHECKTEMPLATEVERIFY with CTV argument in the program should fail policy pass consensus if witness stack is not 32 bytes"
-        )
-        check_template_verify_tx_empty_stack.wit.vtxinwit[0].scriptWitness.stack = [
-            CScript([OP_TRUE]),
-            empty_stack_script,
-        ]
-        assert_raises_rpc_error(
-            -26,
-            DISCOURAGED_ERROR,
-            self.nodes[0].sendrawtransaction,
-            check_template_verify_tx_empty_stack.serialize().hex(),
-        )
-        self.log.info(
-            "OP_CHECKTEMPLATEVERIFY with wrong size argument on the witness stack rejected by sendrawtransaction as discouraged"
-        )
-
-        # Now we verify that a block with this transaction is valid
-        blockhash = self.add_block([check_template_verify_tx_empty_stack])
-        self.log.info(
-            "Segwit OP_CHECKTEMPLATEVERIFY with empty stack spend accepted in a block with something on the witness stack"
-        )
-        self.log.info("Rolling back the block")
-        # Reset tip
-        self.nodes[0].invalidateblock(blockhash)
-
-        # Put the correct hash on
-        self.log.info(
-            "Testing OP_CHECKTEMPLATEVERIFY spend with template hash from the witness stack"
-        )
-        h = check_template_verify_tx_empty_stack.get_standard_template_hash(0)
-        check_template_verify_tx_empty_stack.wit.vtxinwit[0].scriptWitness.stack = [
-            h,
-            empty_stack_script,
-        ]
-        assert_equal(
-            self.nodes[0].sendrawtransaction(
-                check_template_verify_tx_empty_stack.serialize().hex()
-            ),
-            check_template_verify_tx_empty_stack.txid_hex,
-        )
-        self.log.info(
-            "Witness stack defined OP_CHECKTEMPLATEVERIFY spend accepted by sendrawtransaction"
-        )
-        # Now we verify that a block with this transaction is also valid
-        blockhash = self.add_block([check_template_verify_tx_empty_stack])
-        self.log.info(
-            "Witness stack defined OP_CHECKTEMPLATEVERIFY spend accepted in a block"
-        )
-        self.log.info("Rolling back the block")
-        # Reset tip
-        self.nodes[0].invalidateblock(blockhash)
-
-        self.log.info(
-            "Testing that other 32 byte arguments passed from the witness stack fail"
-        )
-        h = h[::-1]
-        check_template_verify_tx_empty_stack.wit.vtxinwit[0].scriptWitness.stack = [
-            h,
-            empty_stack_script,
-        ]
-        self.fail_block([check_template_verify_tx_empty_stack])
-
-        # Test sendrawtransaction with P2SH
-        # Mathematically, this test cannot succeed since P2SH requires that the
-        # P2SH script is in the scriptsig (which contains H), and H much
-        # contain a commitment to the scriptsig.
-        #
-        # Note that this relies on RIPEMD160 being hard to find a cycle in.
-        # This *could* break one day (P2SH is no longer recommended), but
-        # there's no capability that would be gained by doing so (such as a
-        # recursive covenant), it'd just be a "party trick" (and you could
-        # also possibly steal all existing P2SH addresses).
-        p2sh_check_template_verify_tx = CTransaction()
-        p2sh_check_template_verify_tx.version = 2
-        p2sh_check_template_verify_tx.vin = [
-            CTxIn(p2sh_ctv_outpoint, CScript([script]))
-        ]
-        p2sh_check_template_verify_tx.vout = outputs
-
-        assert_raises_rpc_error(
-            -26,
-            CHECKTEMPLATEVERIFY_ERROR,
-            self.nodes[0].sendrawtransaction,
-            p2sh_check_template_verify_tx.serialize().hex(),
-        )
-        self.log.info(
-            "P2SH OP_CHECKTEMPLATEVERIFY spend rejected by sendrawtransaction"
-        )
-
-        # Now we verify that a block with this transaction is also invalid
-        self.fail_block([p2sh_check_template_verify_tx])
-        self.log.info("P2SH OP_CHECKTEMPLATEVERIFY spend rejected in a block")
-
-        self.log.info(
-            "Testing a congestion control tree using bare OP_CHECKTEMPLATEVERIFY"
-        )
-        # Expand Congestion Control Tree to one specific input
-        out = bare_ctv_tree_outpoint
+        self.log.info("A congestion control tree of taproot OP_CHECKTEMPLATEVERIFY outputs")
+        # Expand the tree down to one leaf
+        out, witness = tree_outpoint, tree_root_witness
         txs = []
-        for level in congestion_tree_txo[1:]:
-            spendtx = CTransaction()
-            spendtx.version = 2
-            spendtx.vin += [CTxIn(out)]
-            spendtx.vout += level[:2]
-            out = COutPoint(int(spendtx.txid_hex, 16), 0)
-            txs.append(spendtx)
+        for level in tree[1:]:
+            tx = spend([out], [o for o, _ in level[:2]], [witness])
+            txs.append(tx)
+            out, witness = COutPoint(int(tx.rehash(), 16), 0), level[0][1]
         self.add_block(txs)
 
-        self.log.info("Testing bare OP_CHECKTEMPLATEVERIFY with CTV at position 2")
-        check_template_verify_tx_pos_2 = CTransaction()
-        check_template_verify_tx_pos_2.version = 2
-        check_template_verify_tx_pos_2.vin = [CTxIn(bare_ctv_position_2_outpoint)]
-        check_template_verify_tx_pos_2.vout = outputs_position_2
-        self.log.info(
-            "Testing that the transaction fails because we have too few inputs"
-        )
-        self.fail_block([check_template_verify_tx_pos_2])
-        check_template_verify_tx_pos_2.vin += [CTxIn(bare_anyone_can_spend_outpoint)]
-        check_template_verify_tx_pos_2.txid_hex
-        self.log.info(
-            "Testing that the transaction fails because the inputs are in the wrong order"
-        )
-        self.fail_block([check_template_verify_tx_pos_2])
-        self.log.info(
-            "Testing that the transaction succeeds when the inputs are in the correct order"
-        )
-        check_template_verify_tx_pos_2.vin.reverse()
-        check_template_verify_tx_pos_2.txid_hex
-        blockhash = self.add_block([check_template_verify_tx_pos_2])
-        self.nodes[0].invalidateblock(blockhash)
-        check_template_verify_tx_pos_2.vin[0].scriptSig = CScript([OP_TRUE])
-        check_template_verify_tx_pos_2.txid_hex
-        self.log.info(
-            "Testing that the transaction fails because the scriptSig on the other input has been modified"
-        )
-        self.fail_block([check_template_verify_tx_pos_2])
+        self.log.info("Taproot OP_CHECKTEMPLATEVERIFY at input index 1")
+        pos_2_tx = spend([pos_2_outpoint], outputs_pos_2, [pos_2_witness])
+        self.log.info("... fails with too few inputs")
+        self.fail_block([pos_2_tx])
+        self.log.info("... fails with the inputs in the wrong order")
+        pos_2_tx = spend([pos_2_outpoint, anyone_can_spend_outpoint], outputs_pos_2, [pos_2_witness, None])
+        self.fail_block([pos_2_tx])
+        self.log.info("... succeeds with the inputs in the right order")
+        pos_2_tx = spend([anyone_can_spend_outpoint, pos_2_outpoint], outputs_pos_2, [None, pos_2_witness])
+        self.add_block_and_roll_back([pos_2_tx])
+        self.log.info("... fails if the scriptSig of the other input changes")
+        pos_2_tx = spend([anyone_can_spend_outpoint, pos_2_outpoint], outputs_pos_2, [None, pos_2_witness],
+                         [CScript([OP_TRUE]), CScript()])
+        self.fail_block([pos_2_tx])
 
-        self.log.info(
-            "Testing bare OP_CHECKTEMPLATEVERIFY with CTV at position 1 with specific scriptSigs"
-        )
-        check_template_verify_tx_specific_scriptSigs = CTransaction()
-        check_template_verify_tx_specific_scriptSigs.version = 2
-        check_template_verify_tx_specific_scriptSigs.vin = [
-            CTxIn(bare_ctv_specific_scriptSigs_outpoint, CScript([OP_TRUE])),
-            CTxIn(bare_anyone_can_spend_outpoint, CScript([OP_TRUE])),
-        ]
-        check_template_verify_tx_specific_scriptSigs.vout = outputs_specific_scriptSigs
-        check_template_verify_tx_specific_scriptSigs.txid_hex
-        self.log.info(
-            "Testing bare OP_CHECKTEMPLATEVERIFY rejects incorrect scriptSigs"
-        )
-        self.fail_block([check_template_verify_tx_specific_scriptSigs])
+        self.log.info("Taproot OP_CHECKTEMPLATEVERIFY committing to another input's scriptSig")
+        self.log.info("... rejects the wrong scriptSig")
+        ss_tx = spend([ss_outpoint, anyone_can_spend_outpoint], outputs_ss, [ss_witness, None],
+                      [CScript(), CScript([OP_TRUE])])
+        self.fail_block([ss_tx])
+        self.log.info("... accepts the committed scriptSig")
+        ss_tx = spend([ss_outpoint, anyone_can_spend_outpoint], outputs_ss, [ss_witness, None],
+                      [CScript(), CScript([OP_FALSE])])
+        self.add_block_and_roll_back([ss_tx])
+        self.log.info("... also at input index 1 (uncached hash computation)")
+        ss_pos_2_tx = spend([anyone_can_spend_outpoint, ss_pos_2_outpoint], outputs_ss_pos_2, [None, ss_pos_2_witness],
+                            [CScript([OP_TRUE]), CScript()])
+        self.add_block([ss_pos_2_tx])
 
-        self.log.info("Testing bare OP_CHECKTEMPLATEVERIFY accepts correct scriptSigs")
-        check_template_verify_tx_specific_scriptSigs.vin[1].scriptSig = CScript(
-            [OP_FALSE]
-        )
-        check_template_verify_tx_specific_scriptSigs.txid_hex
-        blockhash = self.add_block([check_template_verify_tx_specific_scriptSigs])
-        self.nodes[0].invalidateblock(blockhash)
-
-        self.log.info(
-            "Testing bare OP_CHECKTEMPLATEVERIFY with CTV at position 2 with specific scriptSigs"
-        )
-        # This is only really to test that uncached values work correctly with scriptSig set
-        check_template_verify_tx_specific_scriptSigs_position_2 = CTransaction()
-        check_template_verify_tx_specific_scriptSigs_position_2.version = 2
-        check_template_verify_tx_specific_scriptSigs_position_2.vin = [
-            CTxIn(bare_anyone_can_spend_outpoint, CScript([OP_TRUE])),
-            CTxIn(
-                bare_ctv_specific_scriptSigs_position_2_outpoint, CScript([OP_FALSE])
-            ),
-        ]
-        check_template_verify_tx_specific_scriptSigs_position_2.vout = (
-            outputs_specific_scriptSigs_position_2
-        )
-        check_template_verify_tx_specific_scriptSigs_position_2.txid_hex
-        self.add_block([check_template_verify_tx_specific_scriptSigs_position_2])
+        self.log.info("Outside tapscript OP_CHECKTEMPLATEVERIFY is OP_NOP4")
+        other_outputs = [CTxOut(amount_sats - 1000, random_p2sh())]
+        segwit_tx = spend([segwit_outpoint], other_outputs, [[script]])
+        p2sh_tx = spend([p2sh_outpoint], other_outputs, scriptsigs=[CScript([script])])
+        bare_tx = spend([bare_outpoint], other_outputs)
+        self.log.info("... segwit v0 and P2SH spends fail policy as an upgradable NOP")
+        self.mempool_rejects(segwit_tx, DISCOURAGED_ERROR)
+        self.mempool_rejects(p2sh_tx, DISCOURAGED_ERROR)
+        self.log.info("... and a template mismatch is valid in a block (segwit v0, P2SH, bare)")
+        self.add_block([segwit_tx, p2sh_tx, bare_tx])
 
 
 if __name__ == "__main__":
