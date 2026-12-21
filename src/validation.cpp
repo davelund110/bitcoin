@@ -297,6 +297,24 @@ static unsigned int UnifiedSighashMempoolFlag(const ChainstateManager& chainman)
                ? uint32_t{SCRIPT_VERIFY_UNIFIED_SIGHASH} : uint32_t{0};
 }
 
+/** Apply the CHECKTEMPLATEVERIFY (BIP 119) rules of the next block to mempool
+ * script flags.
+ *
+ * Until the deployment is active for the block after the tip, the opcode stays
+ * OP_NOP4, which policy discourages as it always has. From then on it is
+ * enforced and spending through it is standard. Enforcement is added whatever
+ * the caller asked policy to ignore, so a transaction the next block would
+ * reject never enters the mempool. */
+static unsigned int CtvMempoolFlags(unsigned int flags, const Chainstate& chainstate) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    AssertLockHeld(::cs_main);
+    if (DeploymentActiveAfter(chainstate.m_chain.Tip(), chainstate.m_chainman, Consensus::DEPLOYMENT_CTV)) {
+        flags |= SCRIPT_VERIFY_CHECKTEMPLATEVERIFY;
+        flags &= ~uint32_t{SCRIPT_VERIFY_DISCOURAGE_CHECKTEMPLATEVERIFY};
+    }
+    return flags;
+}
+
 /** Compute accurate total signature operation cost of a transaction.
  *  Not consensus-critical, since legacy sigops counting is always used in the protocol.
  */
@@ -1506,11 +1524,16 @@ unsigned int PolicyScriptVerifyFlags(const ignore_rejects_type& ignore_rejects)
     if (ignore_rejects.count("non-mandatory-script-verify-flag-upgradable")) {
         constexpr unsigned int upgradable_policy_flags =
             SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS |
+            SCRIPT_VERIFY_DISCOURAGE_CHECKTEMPLATEVERIFY |
+            SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_CHECKTEMPLATEVERIFY |
             SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE;
         flags &= ~upgradable_policy_flags;
     } else {
         if (ignore_rejects.count("non-mandatory-script-verify-flag-upgradable-nops")) {
-            flags &= ~SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS;
+            // OP_NOP4 is OP_CHECKTEMPLATEVERIFY, discouraged by its own flags
+            flags &= ~(SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS |
+                       SCRIPT_VERIFY_DISCOURAGE_CHECKTEMPLATEVERIFY |
+                       SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_CHECKTEMPLATEVERIFY);
         }
         if (ignore_rejects.count("non-mandatory-script-verify-flag-upgradable-pubkeytype")) {
             flags &= ~SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE;
@@ -1562,8 +1585,8 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     // ConsensusScriptChecks shares ws.m_precomputed_txdata with this call, and
     // what that precomputes depends on SCRIPT_VERIFY_UNIFIED_SIGHASH, so both take
     // that flag from the same place.
-    unsigned int scriptVerifyFlags = PolicyScriptVerifyFlags(args.m_ignore_rejects) |
-        UnifiedSighashMempoolFlag(m_active_chainstate.m_chainman);
+    const unsigned int scriptVerifyFlags = CtvMempoolFlags(PolicyScriptVerifyFlags(args.m_ignore_rejects) |
+        UnifiedSighashMempoolFlag(m_active_chainstate.m_chainman), m_active_chainstate);
 
     // The datacarrier recount below runs only when -datacarrierfullcount is on, the limit is enforced,
     // and the transaction has a witness: only a script taken from the witness is recounted, so without
@@ -1573,12 +1596,6 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     const bool recount{m_pool.m_opts.datacarrier_fullcount &&
                        !args.m_ignore_rejects.count("txn-datacarrier-exceeded") &&
                        tx.HasWitness()};
-
-    // CHECKTEMPLATEVERIFY (BIP119) is always active on regtest, but no other chain.
-    if (args.m_chainparams.GetChainType() == ChainType::REGTEST) {
-        scriptVerifyFlags |= SCRIPT_VERIFY_CHECKTEMPLATEVERIFY;
-        scriptVerifyFlags &= ~SCRIPT_VERIFY_DISCOURAGE_CHECKTEMPLATEVERIFY;
-    }
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
