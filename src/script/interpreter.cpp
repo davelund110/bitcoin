@@ -612,6 +612,16 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
 
                 case OP_CHECKTEMPLATEVERIFY:
                 {
+                    // BIP 119 semantics apply in tapscript only. In legacy,
+                    // P2SH and segwit v0 scripts this opcode stays OP_NOP4,
+                    // reserved for upgrades like the other NOPs.
+                    if (sigversion != SigVersion::TAPSCRIPT) {
+                        if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS) {
+                            return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_NOPS);
+                        }
+                        break;
+                    }
+
                     if (flags & SCRIPT_VERIFY_DISCOURAGE_CHECKTEMPLATEVERIFY) {
                         return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_NOPS);
                     }
