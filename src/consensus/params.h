@@ -29,14 +29,14 @@ enum BuriedDeployment : int16_t {
     DEPLOYMENT_CSV,
     DEPLOYMENT_SEGWIT,
     DEPLOYMENT_BLAKE2B,
+    DEPLOYMENT_CTV,
 };
-constexpr bool ValidDeployment(BuriedDeployment dep) { return dep <= DEPLOYMENT_BLAKE2B; }
+constexpr bool ValidDeployment(BuriedDeployment dep) { return dep <= DEPLOYMENT_CTV; }
 
 enum DeploymentPos : uint16_t {
     DEPLOYMENT_TESTDUMMY,
     DEPLOYMENT_TAPROOT, // Deployment of Schnorr/Taproot (BIPs 340-342)
     // NOTE: Also add new deployments to VersionBitsDeploymentInfo in deploymentinfo.cpp
-    DEPLOYMENT_CTV,  // Deployment of CHECKTEMPLATEVERIFY (BIP 119) (regtest only)
     MAX_VERSION_BITS_DEPLOYMENTS
 };
 constexpr bool ValidDeployment(DeploymentPos dep) { return dep < MAX_VERSION_BITS_DEPLOYMENTS; }
@@ -138,6 +138,10 @@ struct Params {
     int SegwitHeight;
     /** Block height at which BLAKE2b hardfork becomes active */
     int Blake2bHeight{std::numeric_limits<int>::max()};
+    /** Block height from which CHECKTEMPLATEVERIFY (BIP 119, tapscript only)
+     * is enforced: a flag day, with no signaling. std::numeric_limits<int>::max()
+     * means no height is set and CTV is never enforced. */
+    int CTVHeight{std::numeric_limits<int>::max()};
     std::vector<unsigned char> Blake2bHeadline;
     uint8_t Blake2bTargetShift{20};
     /**
@@ -232,6 +236,8 @@ struct Params {
             return SegwitHeight;
         case DEPLOYMENT_BLAKE2B:
             return Blake2bHeight;
+        case DEPLOYMENT_CTV:
+            return CTVHeight;
         } // no default case, so the compiler can warn about missing cases
         return std::numeric_limits<int>::max();
     }
