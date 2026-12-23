@@ -100,6 +100,8 @@ BASE_SCRIPTS = [
     'feature_reduced_data_temporary_deployment.py',
     'feature_bip9_max_activation_height.py',
     'feature_rdts.py',
+    'feature_remove_op_return.py',
+    'feature_remove_op_return.py --blake2b',
     'feature_rdts_ignore_rejects.py',
     'feature_block.py',
     'mempool_ephemeral_dust.py',
