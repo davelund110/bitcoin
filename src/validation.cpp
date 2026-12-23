@@ -887,6 +887,13 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     if (tx.IsCoinBase())
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "coinbase");
 
+    // Once OP_RETURN outputs are invalid for the block after the tip, keep
+    // them out of the mempool, whatever policy was asked to ignore.
+    if (DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman, Consensus::DEPLOYMENT_REMOVE_OP_RETURN) &&
+        !Consensus::CheckNoOpReturnOutputs(tx, state)) {
+        return false; // state filled in by CheckNoOpReturnOutputs
+    }
+
     if (tx.version == TRUC_VERSION && m_pool.m_opts.truc_policy == TRUCPolicy::Reject) {
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "version");
     }
@@ -3847,6 +3854,20 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
     m_chain.SetTip(*pindexNew);
     m_chainman.UpdateIBDStatus();
     UpdateTip(pindexNew);
+
+    // If OP_RETURN outputs become invalid with the next block, drop mempool
+    // transactions that have them (and their descendants), so that block
+    // templates stay valid. New ones are refused by MemPoolAccept from here on.
+    if (m_mempool &&
+        DeploymentActiveAfter(pindexNew, m_chainman, Consensus::DEPLOYMENT_REMOVE_OP_RETURN) &&
+        !DeploymentActiveAt(*pindexNew, m_chainman, Consensus::DEPLOYMENT_REMOVE_OP_RETURN)) {
+        for (const auto& info : m_mempool->infoAll()) {
+            TxValidationState dummy_state;
+            if (!Consensus::CheckNoOpReturnOutputs(*info.tx, dummy_state) && m_mempool->exists(GenTxid::Txid(info.tx->GetHash()))) {
+                m_mempool->removeRecursive(*info.tx, MemPoolRemovalReason::REORG);
+            }
+        }
+    }
 
     if (m_mempool) {
         // add mempool stats sample
