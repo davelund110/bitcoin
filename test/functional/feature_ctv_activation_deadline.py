@@ -17,6 +17,10 @@ Checks:
   (bad-version-ctv), and signaling blocks are accepted
 - LOCKED_IN one period before the deadline, ACTIVE at it
 - from the deadline block, policy and consensus enforce CTV in tapscript
+
+With --blake2b, BLAKE2b and the RDTS rules are active from height 100, so the
+window is crossed with BIP 800 version 2 headers, which signal with top bits
+101 instead of 001.
 """
 
 from test_framework.blocktools import (
@@ -50,6 +54,7 @@ CTV_BIT = 5
 PERIOD = 144
 MAX_ACTIVATION_HEIGHT = 4 * PERIOD  # 576: mandatory signaling 288..431, LOCKED_IN 432..575
 NO_TIMEOUT = 0x7fffffffffffffff
+BLAKE2B_HEIGHT = 100
 
 VERSION_SIGNAL = 0x20000000 | (1 << CTV_BIT)
 VERSION_NO_SIGNAL = 0x20000000
@@ -76,11 +81,16 @@ def template_hash(outputs):
 
 
 class CTVActivationDeadlineTest(BitcoinTestFramework):
+    def add_options(self, parser):
+        parser.add_argument("--blake2b", action="store_true", default=False,
+                            help="run with BLAKE2b (version 2 headers) and RDTS active from height 100")
+
     def set_test_params(self):
         self.num_nodes = 1
         self.setup_clean_chain = True
         self.extra_args = [
-            ["-par=1", "-corepolicy=0", f"-vbparams=ctv:0:{NO_TIMEOUT}:0:{MAX_ACTIVATION_HEIGHT}"],
+            ["-par=1", "-corepolicy=0", f"-vbparams=ctv:0:{NO_TIMEOUT}:0:{MAX_ACTIVATION_HEIGHT}"]
+            + ([f"-testactivationheight=blake2b@{BLAKE2B_HEIGHT}", "-rdtsexpiry=2000000000"] if self.options.blake2b else []),
         ]
 
     def ctv_status(self):
@@ -92,9 +102,14 @@ class CTVActivationDeadlineTest(BitcoinTestFramework):
         tip = node.getbestblockhash()
         height = node.getblockcount() + 1
         ntime = node.getblockheader(tip)["time"] + 1
-        block = create_block(int(tip, 16), create_coinbase(height), ntime, version=version, txlist=list(txs))
+        v2 = self.options.blake2b
+        block = create_block(int(tip, 16), create_coinbase(height), ntime, version=version, txlist=list(txs),
+                             height=height, header_v2=v2)
         add_witness_commitment(block)
         block.solve()
+        if v2:
+            # BIP 800: version bits use top bits 101 in a version 2 header
+            assert_equal(int.from_bytes(block.serialize()[:4], "little") >> 29, 0b101)
         assert_equal(node.submitblock(block.serialize().hex()), expect)
         return block
 
@@ -137,6 +152,12 @@ class CTVActivationDeadlineTest(BitcoinTestFramework):
         assert_equal(st["bip9"]["statistics"]["count"], 0)
         assert_equal(st["bip9"]["status_next"], "started")
 
+        self.log.info("Mandatory window: getblocktemplate requires the bit")
+        gbt_rules = ["segwit", "blake2b"] if self.options.blake2b else ["segwit"]
+        tmpl = node.getblocktemplate({"rules": gbt_rules})
+        assert_equal(tmpl["vbrequired"], 1 << CTV_BIT)
+        assert tmpl["version"] & (1 << CTV_BIT)
+
         self.log.info("Mandatory window: a block that does not signal is rejected")
         self.mine_custom(VERSION_NO_SIGNAL, expect="bad-version-ctv")
         assert_equal(node.getblockcount(), 2 * PERIOD - 1)
@@ -172,7 +193,12 @@ class CTVActivationDeadlineTest(BitcoinTestFramework):
         assert_raises_rpc_error(-26, CTV_MEMPOOL_ERROR, node.sendrawtransaction, bad_tx.serialize().hex())
 
         self.log.info("A deadline block that breaks CTV is rejected")
-        self.mine_custom(VERSION_NO_SIGNAL, [bad_tx], expect=CTV_BLOCK_ERROR)
+        # While RDTS applies, a script failure in a block is reported with the
+        # mempool- prefix (its flags are not all mandatory ones); the cause is
+        # the same.
+        expect = CTV_MEMPOOL_ERROR if self.options.blake2b else CTV_BLOCK_ERROR
+        self.mine_custom(VERSION_NO_SIGNAL, [bad_tx], expect=expect)
+        assert_equal(node.getblockcount(), MAX_ACTIVATION_HEIGHT - 1)
 
         self.log.info("CTV is ACTIVE at the deadline")
         node.sendrawtransaction(good_tx.serialize().hex())
