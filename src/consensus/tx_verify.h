@@ -15,6 +15,7 @@
 class CBlockIndex;
 class CCoinsViewCache;
 class CTransaction;
+class CTxOut;
 class TxValidationState;
 
 /** Transaction validation functions */
@@ -58,6 +59,22 @@ int CoinbaseMaturityPolicy(const Params& params, const CBlockIndex* coin_block);
  * OP_RETURN outputs must be <= MAX_OUTPUT_DATA_SIZE (83 bytes).
  */
 bool CheckOutputSizes(const CTransaction& tx, TxValidationState& state);
+
+/**
+ * Whether txout is the one OP_RETURN output a generation transaction may
+ * keep once OP_RETURN outputs are removed: the BIP 141 witness commitment in
+ * its exact 38-byte form (0x6a24aa21a9ed followed by 32 bytes), with a value
+ * of zero.
+ */
+bool IsExactWitnessCommitment(const CTxOut& txout);
+
+/**
+ * Check the OP_RETURN removal rules for a transaction in a block at or
+ * above the activation height. An output whose scriptPubKey begins with
+ * OP_RETURN (0x6a) is invalid, except that a generation transaction may
+ * contain one output for which IsExactWitnessCommitment() is true.
+ */
+bool CheckNoOpReturnOutputs(const CTransaction& tx, TxValidationState& state);
 
 /**
  * Check whether all inputs of this transaction are valid (no double spends and amounts)

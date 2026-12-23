@@ -3151,6 +3151,20 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         }
     }
 
+    // OP_RETURN outputs are invalid from the activation height, in every
+    // transaction; the generation transaction may keep one exact witness
+    // commitment.
+    if (DeploymentActiveAt(*pindex, m_chainman, Consensus::DEPLOYMENT_REMOVE_OP_RETURN)) {
+        for (const auto& ptx : block.vtx) {
+            TxValidationState tx_state;
+            if (!Consensus::CheckNoOpReturnOutputs(*ptx, tx_state)) {
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
+                                     tx_state.GetRejectReason(),
+                                     tx_state.GetDebugMessage() + " in transaction " + ptx->GetHash().ToString());
+            }
+        }
+    }
+
     const int long_maturity_end_height{Consensus::CoinbaseMaturityLongEndHeight(consensusParams, pindex->pprev)};
 
     std::vector<int> prevheights;

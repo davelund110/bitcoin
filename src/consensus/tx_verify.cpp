@@ -15,6 +15,9 @@
 #include <util/check.h>
 #include <util/moneystr.h>
 
+#include <algorithm>
+#include <iterator>
+
 bool IsFinalTx(const CTransaction &tx, int nBlockHeight, int64_t nBlockTime)
 {
     if (tx.nLockTime == 0)
@@ -169,6 +172,32 @@ bool Consensus::CheckOutputSizes(const CTransaction& tx, TxValidationState& stat
         if (txout.scriptPubKey.size() > ((txout.scriptPubKey[0] == OP_RETURN) ? MAX_OUTPUT_DATA_SIZE : MAX_OUTPUT_SCRIPT_SIZE)) {
             return state.Invalid(TxValidationResult::TX_PREMATURE_SPEND, "bad-txns-vout-script-toolarge");
         }
+    }
+    return true;
+}
+
+bool Consensus::IsExactWitnessCommitment(const CTxOut& txout)
+{
+    static constexpr uint8_t COMMITMENT_PREFIX[]{0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed};
+    const CScript& spk{txout.scriptPubKey};
+    return txout.nValue == 0 &&
+           spk.size() == 38 &&
+           std::equal(std::begin(COMMITMENT_PREFIX), std::end(COMMITMENT_PREFIX), spk.begin());
+}
+
+bool Consensus::CheckNoOpReturnOutputs(const CTransaction& tx, TxValidationState& state)
+{
+    bool commitment_seen{false};
+    for (const auto& txout : tx.vout) {
+        const CScript& spk{txout.scriptPubKey};
+        if (spk.empty() || spk[0] != OP_RETURN) continue;
+        if (tx.IsCoinBase() && !commitment_seen && IsExactWitnessCommitment(txout)) {
+            commitment_seen = true;
+            continue;
+        }
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-vout-opreturn",
+                             tx.IsCoinBase() ? "OP_RETURN output in generation transaction other than one witness commitment"
+                                             : "OP_RETURN output");
     }
     return true;
 }

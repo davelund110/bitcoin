@@ -126,6 +126,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nTimeout = 1628640000; // August 11th, 2021
         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].min_activation_height = 709632; // Approximately November 12th, 2021
 
+        // OP_RETURN output removal: no activation parameters yet, so it is
+        // not enforced. Bit 6 is reserved for its deployment.
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].bit = 6;
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].min_activation_height = 0;
+
         consensus.Blake2bHeight = 961640;
         m_stale_peer_common_height = 961631;
         {
@@ -335,6 +342,12 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nTimeout = 1628640000; // August 11th, 2021
         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].min_activation_height = 0; // No activation delay
 
+        // OP_RETURN output removal: no activation parameters yet.
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].bit = 6;
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].min_activation_height = 0;
+
         consensus.nMinimumChainWork = uint256{"0000000000000000000000000000000000000000000015f5e0c9f13455b0eb17"};
         consensus.defaultAssumeValid = uint256{"00000000000003fc7967410ba2d0a8a8d50daedc318d43e8baf1a9782c236a57"}; // 3974606
 
@@ -432,6 +445,12 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].min_activation_height = 0; // No activation delay
+
+        // OP_RETURN output removal: no activation parameters yet.
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].bit = 6;
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].min_activation_height = 0;
 
         consensus.Blake2bHeight = 150308;
         m_stale_peer_common_height = consensus.Blake2bHeight - 1;
@@ -594,6 +613,14 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].min_activation_height = 0; // No activation delay
 
+        // OP_RETURN output removal is never deployed on signet: BIP 325 puts
+        // the block solution in the witness commitment output, which these
+        // rules would make invalid.
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].bit = 6;
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].min_activation_height = 0;
+
         // message start is defined as the first 4 bytes of the sha256d of the block script
         HashWriter h{};
         h << consensus.signet_challenge;
@@ -668,6 +695,14 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].min_activation_height = 0; // No activation delay
+
+        // OP_RETURN output removal: not active by default, so existing tests
+        // keep their OP_RETURN outputs; use -vbparams=remove_op_return:... to
+        // test it.
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].bit = 6;
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_REMOVE_OP_RETURN].min_activation_height = 0;
 
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
