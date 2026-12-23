@@ -441,7 +441,9 @@ void Chainstate::MaybeUpdateMempoolForReorg(
                 const Coin& coin{CoinsTip().AccessCoin(txin.prevout)};
                 assert(!coin.IsSpent());
                 const auto mempool_spend_height{m_chain.Tip()->nHeight + 1};
-                if (coin.IsCoinBase() && mempool_spend_height - coin.nHeight < Consensus::CoinbaseMaturityPolicy(consensusParams, m_chain[coin.nHeight])) {
+                if (coin.IsCoinBase() && mempool_spend_height - coin.nHeight <
+                        Consensus::CoinbaseMaturityPolicy(consensusParams, m_chain[coin.nHeight],
+                                                          LongCoinbaseMaturityResumeHeight(m_chain.Tip(), m_chainman))) {
                     return true;
                 }
             }
@@ -1037,7 +1039,8 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
                                   consensusParams.CoinbaseMaturityLong,
                                   consensusParams.CoinbaseMaturityLongStartHeight,
                                   Consensus::CoinbaseMaturityLongEndHeight(consensusParams, m_active_chainstate.m_chain.Tip()),
-                                  consensusParams.CoinbaseMaturityBeforeRolling())) {
+                                  consensusParams.CoinbaseMaturityBeforeRolling(),
+                                  LongCoinbaseMaturityResumeHeight(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman))) {
         return false; // state filled in by CheckTxInputs
     }
 
@@ -3152,6 +3155,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     }
 
     const int long_maturity_end_height{Consensus::CoinbaseMaturityLongEndHeight(consensusParams, pindex->pprev)};
+    const int long_maturity_resume_height{LongCoinbaseMaturityResumeHeight(pindex->pprev, m_chainman)};
 
     std::vector<int> prevheights;
     CAmount nFees = 0;
@@ -3171,7 +3175,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
             CAmount txfee = 0;
             TxValidationState tx_state;
             if (!Consensus::CheckTxInputs(tx, tx_state, view, pindex->nHeight, txfee, chk_input_rules,
-                                          consensusParams, long_maturity_end_height)) {
+                                          consensusParams, long_maturity_end_height, long_maturity_resume_height)) {
                 // Any transaction validation failure in ConnectBlock is a block consensus failure
                 state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
                               tx_state.GetRejectReason(),
@@ -7539,6 +7543,14 @@ Chainstate& ChainstateManager::ActivateExistingSnapshot(uint256 base_blockhash)
     m_active_chainstate->m_mempool = nullptr;
     m_active_chainstate = m_snapshot_chainstate.get();
     return *m_snapshot_chainstate;
+}
+
+int LongCoinbaseMaturityResumeHeight(const CBlockIndex* pindex_prev, const ChainstateManager& chainman)
+{
+    if (!DeploymentActiveAfter(pindex_prev, chainman, Consensus::DEPLOYMENT_PERMANENT_COINBASE_MATURITY)) {
+        return std::numeric_limits<int>::max();
+    }
+    return chainman.m_versionbitscache.StateSinceHeight(pindex_prev, chainman.GetConsensus(), Consensus::DEPLOYMENT_PERMANENT_COINBASE_MATURITY);
 }
 
 bool IsBIP30Repeat(const CBlockIndex& block_index)

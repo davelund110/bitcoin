@@ -199,4 +199,74 @@ BOOST_FIXTURE_TEST_CASE(mainnet_later_activation_preserves_history, BasicTesting
     BOOST_CHECK_EQUAL(Consensus::CoinbaseMaturityPolicy(params, &reward), 100);
 }
 
+BOOST_FIXTURE_TEST_CASE(permanent_maturity_resume_height, BasicTestingSetup)
+{
+    Consensus::Params params;
+    params.CoinbaseMaturityLongUntilRdts = true;
+    params.CoinbaseMaturityLong = 25920;
+    params.RdtsExpiryTime = 1000;
+    std::vector<CBlockIndex> blocks(40);
+    for (int i = 0; i < 40; ++i) {
+        blocks[i].nHeight = i;
+        blocks[i].nTime = 980 + i;
+        blocks[i].pprev = i ? &blocks[i - 1] : nullptr;
+        blocks[i].BuildSkip();
+    }
+    // Rewards from height 26 are mined after expiry.
+    BOOST_CHECK_EQUAL(Consensus::CoinbaseMaturityLongEndHeight(params, &blocks[39]), 26);
+
+    // Without the deployment, post-expiry rewards need 100 blocks.
+    BOOST_CHECK_EQUAL(Consensus::CoinbaseMaturityPolicy(params, &blocks[27]), 100);
+    // Activated before expiry: coverage never stops.
+    BOOST_CHECK_EQUAL(Consensus::CoinbaseMaturityPolicy(params, &blocks[26], 20), 25920);
+    BOOST_CHECK_EQUAL(Consensus::CoinbaseMaturityPolicy(params, &blocks[39], 20), 25920);
+    // Activated after expiry (height 30): rewards mined in between keep 100.
+    BOOST_CHECK_EQUAL(Consensus::CoinbaseMaturityPolicy(params, &blocks[29], 30), 100);
+    BOOST_CHECK_EQUAL(Consensus::CoinbaseMaturityPolicy(params, &blocks[30], 30), 25920);
+
+    CCoinsView base;
+    CCoinsViewCache view{&base};
+    auto check = [&](int coin_height, int spend_height, int resume) {
+        CMutableTransaction tx;
+        tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256{static_cast<uint8_t>(coin_height)}), 0});
+        tx.vout.emplace_back(1, CScript{});
+        if (!view.HaveCoin(tx.vin[0].prevout)) {
+            view.AddCoin(tx.vin[0].prevout, Coin{CTxOut{1, CScript{}}, coin_height, true}, false);
+        }
+        TxValidationState state;
+        CAmount fee;
+        return Consensus::CheckTxInputs(CTransaction{tx}, state, view, spend_height, fee,
+            CheckTxInputsRules::None, 25920, 0, 26, COINBASE_MATURITY, resume);
+    };
+    const int none{std::numeric_limits<int>::max()};
+    BOOST_CHECK(check(27, 27 + 100, none));
+    BOOST_CHECK(!check(27, 27 + 100, 20));
+    BOOST_CHECK(!check(27, 27 + 25919, 20));
+    BOOST_CHECK(check(27, 27 + 25920, 20));
+    BOOST_CHECK(check(29, 29 + 100, 30));
+    BOOST_CHECK(!check(30, 30 + 100, 30));
+    BOOST_CHECK(check(30, 30 + 25920, 30));
+    // Rewards mined before expiry are covered either way.
+    BOOST_CHECK(!check(25, 25 + 100, none));
+
+    // The schedule-level check passes the resume height through.
+    const auto main{CChainParams::Main()};
+    const auto& main_params{main->GetConsensus()};
+    auto check_main = [&](int coin_height, int spend_height, int end, int resume) {
+        CCoinsView main_base;
+        CCoinsViewCache main_view{&main_base};
+        CMutableTransaction tx;
+        tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+        tx.vout.emplace_back(1, CScript{});
+        main_view.AddCoin(tx.vin[0].prevout, Coin{CTxOut{1, CScript{}}, coin_height, true}, false);
+        TxValidationState state;
+        CAmount fee;
+        return Consensus::CheckTxInputs(CTransaction{tx}, state, main_view, spend_height, fee,
+                                        CheckTxInputsRules::None, main_params, end, resume);
+    };
+    BOOST_CHECK(check_main(1000000, 1000100, 999000, none));
+    BOOST_CHECK(!check_main(1000000, 1000100, 999000, 990000));
+    BOOST_CHECK(check_main(1000000, 1000000 + 25920, 999000, 990000));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

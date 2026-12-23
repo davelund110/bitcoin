@@ -49,8 +49,11 @@ struct Params;
  * Uses mining-block parent MTP, so pre-expiry rewards retain their full depth.
  */
 int CoinbaseMaturityLongEndHeight(const Params& params, const CBlockIndex* tip);
-/** Policy maturity for a reward, with conservative handling of unknown blocks. */
-int CoinbaseMaturityPolicy(const Params& params, const CBlockIndex* coin_block);
+/** Policy maturity for a reward, with conservative handling of unknown blocks.
+ * Rewards at or above long_maturity_resume_height keep the long maturity after
+ * RDTS expiry. */
+int CoinbaseMaturityPolicy(const Params& params, const CBlockIndex* coin_block,
+                           int long_maturity_resume_height = std::numeric_limits<int>::max());
 
 /**
  * Check whether all outputs of this transaction satisfy size limits.
@@ -68,17 +71,22 @@ bool CheckOutputSizes(const CTransaction& tx, TxValidationState& state);
  *                                      or std::numeric_limits<int>::max() to disable.
  * @param[in] long_maturity_end_height Exclusive upper coinbase height covered by long maturity.
  * @param[in] coinbase_maturity_before_start Policy depth for rewards before the start height.
+ * @param[in] long_maturity_resume_height First coinbase height covered by long maturity again
+ *                                        after long_maturity_end_height (permanent coinbase
+ *                                        maturity), or std::numeric_limits<int>::max() if none.
  * Preconditions: tx.IsCoinBase() is false.
  */
 [[nodiscard]] bool CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, CAmount& txfee, CheckTxInputsRules rules,
                                  int coinbase_maturity_long,
                                  int long_maturity_start_height,
                                  int long_maturity_end_height = std::numeric_limits<int>::max(),
-                                 int coinbase_maturity_before_start = COINBASE_MATURITY);
+                                 int coinbase_maturity_before_start = COINBASE_MATURITY,
+                                 int long_maturity_resume_height = std::numeric_limits<int>::max());
 /** Check consensus inputs against both the historical and rolling maturity schedules. */
 [[nodiscard]] bool CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs,
                                 int spend_height, CAmount& txfee, CheckTxInputsRules rules, const Params& params,
-                                int long_maturity_end_height = std::numeric_limits<int>::max());
+                                int long_maturity_end_height = std::numeric_limits<int>::max(),
+                                int long_maturity_resume_height = std::numeric_limits<int>::max());
 } // namespace Consensus
 
 /** Auxiliary functions for transaction validation (ideally should not be exposed) */

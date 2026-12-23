@@ -2008,6 +2008,7 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const ChainstateManager& 
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_SEGWIT);
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_TESTDUMMY);
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_TAPROOT);
+    SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_PERMANENT_COINBASE_MATURITY);
     RdtsFlagDayDescPushBack(blockindex, softforks, chainman);
     UniValue maturity{GetCoinbaseMaturityDeploymentInfo(chainman.GetConsensus(), blockindex->nHeight + 1)};
     if (!maturity.isNull()) softforks.pushKV("long_coinbase_maturity", std::move(maturity));

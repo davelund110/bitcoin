@@ -1455,6 +1455,12 @@ bool DeploymentEnabled(const ChainstateManager& chainman, DEP dep)
 /** Identifies blocks that overwrote an existing coinbase output in the UTXO set (see BIP30) */
 bool IsBIP30Repeat(const CBlockIndex& block_index);
 
+/** First coinbase height that needs the long maturity again after RDTS expiry,
+ * for a block built on pindex_prev: the activation height of the
+ * permanent_coinbase_maturity deployment, or std::numeric_limits<int>::max()
+ * while it is not active for that block. */
+int LongCoinbaseMaturityResumeHeight(const CBlockIndex* pindex_prev, const ChainstateManager& chainman);
+
 /** Identifies blocks which coinbase output was subsequently overwritten in the UTXO set (see BIP30) */
 bool IsBIP30Unspendable(const CBlockIndex& block_index);
 

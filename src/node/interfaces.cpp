@@ -340,7 +340,8 @@ public:
     int coinbaseMaturity(int coin_height) override
     {
         LOCK(::cs_main);
-        return Consensus::CoinbaseMaturityPolicy(chainman().GetConsensus(), chainman().ActiveChain()[coin_height]);
+        return Consensus::CoinbaseMaturityPolicy(chainman().GetConsensus(), chainman().ActiveChain()[coin_height],
+                                                 LongCoinbaseMaturityResumeHeight(chainman().ActiveChain().Tip(), chainman()));
     }
     double getVerificationProgress() override
     {
@@ -591,7 +592,8 @@ public:
     int coinbaseMaturity(const uint256& block_hash) override
     {
         LOCK(::cs_main);
-        return Consensus::CoinbaseMaturityPolicy(chainman().GetConsensus(), chainman().m_blockman.LookupBlockIndex(block_hash));
+        return Consensus::CoinbaseMaturityPolicy(chainman().GetConsensus(), chainman().m_blockman.LookupBlockIndex(block_hash),
+                                                 LongCoinbaseMaturityResumeHeight(chainman().ActiveChain().Tip(), chainman()));
     }
     int maxCoinbaseMaturity() override
     {
